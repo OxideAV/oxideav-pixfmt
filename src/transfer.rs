@@ -186,7 +186,7 @@ const PQ_PEAK: f32 = 10000.0;
 
 /// PQ EOTF normalised to `[0, 1]`. Maps a PQ-encoded signal `e' ∈ [0, 1]`
 /// to relative luminance in `[0, 1]` (where 1.0 corresponds to the
-/// 10 000 cd/m² peak). Multiply by [`PQ_PEAK`] to recover the absolute
+/// 10 000 cd/m² peak). Multiply by `PQ_PEAK` to recover the absolute
 /// cd/m² luminance.
 pub fn pq_eotf_normalised(e_prime: f32) -> f32 {
     let e = e_prime.clamp(0.0, 1.0);

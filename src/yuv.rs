@@ -4,7 +4,7 @@
 //!
 //! The per-pixel math runs in signed fixed-point (Q15) integer arithmetic
 //! so the hot loops avoid f32 conversion and give a clean target for the
-//! SIMD vectorisation in [`crate::yuv_simd`]. Scalar results match the
+//! SIMD vectorisation in `crate::yuv_simd`. Scalar results match the
 //! historical f32 implementation within ±1 LSB after rounding.
 
 use crate::convert::ColorSpace;

@@ -2,7 +2,7 @@
 //!
 //! A [`Palette`] is a flat list of RGBA colours (up to 256 entries).
 //! [`generate_palette`] is the public entry point for building one from
-//! a batch of source [`VideoFrame`](oxideav_core::VideoFrame)s. Three
+//! a batch of source [`VideoFrame`]s. Three
 //! strategies are supported:
 //!
 //! - [`PaletteStrategy::Uniform`] — fixed 3-3-2 cube, 256 entries.
@@ -86,7 +86,7 @@ impl PaletteGenOptions {
 }
 
 /// Build a palette from a batch of frames. Every frame must be
-/// `Rgb24` or `Rgba` — use [`crate::convert`] to stage through one
+/// `Rgb24` or `Rgba` — use [`fn@crate::convert`] to stage through one
 /// of those first. Each frame is paired with its [`FrameInfo`]
 /// because stream-level properties (format, width, height) are no
 /// longer carried on [`VideoFrame`].

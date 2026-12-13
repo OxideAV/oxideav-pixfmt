@@ -23,7 +23,7 @@
 //!
 //! # Numerical accuracy
 //!
-//! All `u8 × u8 → u8` multiplications go through [`mul_div_255`],
+//! All `u8 × u8 → u8` multiplications go through `mul_div_255`,
 //! which computes `round(a × b / 255)` bit-exactly for every pair of
 //! u8 inputs using only integer arithmetic. The shift trick
 //! `t = a × b + 128; (t + (t >> 8)) >> 8` is the standard fast form

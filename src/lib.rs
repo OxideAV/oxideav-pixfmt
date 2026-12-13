@@ -10,10 +10,10 @@
 //!
 //! # Entry points
 //!
-//! - [`convert`] — the single conversion function; dispatches on
+//! - [`fn@convert`] — the single conversion function; dispatches on
 //!   `(src_info.format, dst_format)` (the caller provides the source
 //!   format / dimensions via [`FrameInfo`]) and returns a freshly
-//!   allocated [`VideoFrame`].
+//!   allocated [`VideoFrame`](oxideav_core::VideoFrame).
 //! - [`generate_palette`] — build a [`Palette`] from one or more source
 //!   frames, honouring the selected [`PaletteStrategy`].
 //! - [`convert_in_place_if_same`] — trivial passthrough helper for the
@@ -66,7 +66,7 @@
 //! The 8-bit planar YUV(A) ↔ `Rgb24` / `Rgba` rows share one row-band
 //! engine: tight planes are borrowed rather than copied, RGBA is
 //! interleaved in the same pass as the decode, and the picture is cut
-//! into bands of whole chroma rows. [`convert`] runs serial (the
+//! into bands of whole chroma rows. [`fn@convert`] runs serial (the
 //! oxideav-core threading contract's default); [`convert_with`] with a
 //! [`ConvertContext`] whose `execution` budget is above one converts the
 //! bands on scoped threads. The output is byte-identical at every
@@ -75,7 +75,7 @@
 //!
 //! # Feature coverage
 //!
-//! Not every pair in the Cartesian product of [`PixelFormat`] variants
+//! Not every pair in the Cartesian product of [`PixelFormat`](oxideav_core::PixelFormat) variants
 //! is supported; the first-tier matrix is:
 //!
 //! - RGB family (Rgb24/Bgr24/Rgba/Bgra/Argb/Abgr) all-to-all.
@@ -245,13 +245,13 @@
 //! side-channel** defined by [`oxideav_core::VideoFrame`] — one
 //! LSB-anchored byte per image plane naming that plane's true depth,
 //! e.g. `[12, 10, 10]` for a wavelet codec's 12-bit luma + 10-bit
-//! chroma on a `Yuv444P12Le` / `Yuv444P16Le` surface. [`convert`]
+//! chroma on a `Yuv444P12Le` / `Yuv444P16Le` surface. [`fn@convert`]
 //! honours the record (marked planes convert at their recorded depth),
 //! rejects invalid records (`0` or above the surface's nominal depth)
 //! with `Error::Invalid`, ignores records on `Pal8` (indices are not
 //! magnitudes) and on the float surfaces (binary32 samples are
 //! magnitudes already), and always emits nominal-depth output with no record
-//! attached — see the policy section on [`convert`] for the details.
+//! attached — see the policy section on [`fn@convert`] for the details.
 
 pub mod alpha;
 #[doc(hidden)]

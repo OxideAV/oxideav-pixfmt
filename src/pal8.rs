@@ -1,6 +1,6 @@
 //! Pal8 encode / decode.
 //!
-//! [`expand_to_rgb24`] and [`expand_to_rgba`] turn a Pal8 plane into
+//! `expand_to_rgb24` and `expand_to_rgba` turn a Pal8 plane into
 //! a packed RGB/RGBA buffer using a provided [`Palette`]. The encode
 //! side, [`quantise_rgb24_to_pal8`] and [`quantise_rgba_to_pal8`],
 //! uses a nearest-colour search (Euclidean distance in RGB) with
