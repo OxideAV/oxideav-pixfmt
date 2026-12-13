@@ -190,11 +190,10 @@ use oxideav_pixfmt::{generate_palette, Dither, FrameInfo, PaletteGenOptions, Pal
 let frames: Vec<(&oxideav_core::VideoFrame, FrameInfo)> = collect_reference_frames();
 let palette = generate_palette(
     &frames,
-    &PaletteGenOptions {
-        max_colors: 255,                     // u8 — 1..=255
-        strategy: PaletteStrategy::MedianCut,
-        transparency: None,
-    },
+    &PaletteGenOptions::new()
+        .with_max_colors(255) // u8 — 1..=255
+        .with_strategy(PaletteStrategy::MedianCut)
+        .with_transparency(None),
 ).expect("palette generation");
 
 // Quantise a tightly-packed RGB24 buffer against the palette.
@@ -288,10 +287,7 @@ let dst = convert(
     &src,
     src_info,
     PixelFormat::Rgb24,
-    &ConvertOptions {
-        color_space: ColorSpace::Bt709Limited,
-        ..Default::default()
-    },
+    &ConvertOptions::new().with_color_space(ColorSpace::Bt709Limited),
 ).expect("convert");
 ```
 
