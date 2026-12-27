@@ -5,6 +5,8 @@ use super::IccError;
 use super::curve::{Curve, parametric_param_count};
 use super::lut::{Clut, Lut, LutKind, Stage};
 use super::mpe::{Mpe, parse_mpet};
+use super::named::NamedColorList;
+use super::pcs::PcsKind;
 
 /// Profile/device class (ICC.1:2022 §7.2.5, Table 18).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -281,6 +283,8 @@ pub struct IccProfile {
     /// tag cannot be evaluated (§8.10.2 a) then falls back).
     pub(crate) d2b: [Option<Mpe>; 4],
     pub(crate) b2d: [Option<Mpe>; 4],
+    /// `ncl2` (§9.2.37).
+    pub(crate) named: Option<NamedColorList>,
 }
 
 // --------------------------------------------------------------------
@@ -392,6 +396,7 @@ impl IccProfile {
             b2a: [None, None, None],
             d2b: [None, None, None, None],
             b2d: [None, None, None, None],
+            named: None,
         };
         p.decode_tags()?;
         Ok(p)
@@ -448,7 +453,30 @@ impl IccProfile {
             self.d2b[i] = self.tag_data(d2b[i]).and_then(|t| parse_mpet(t).ok());
             self.b2d[i] = self.tag_data(b2d[i]).and_then(|t| parse_mpet(t).ok());
         }
+        if let Some(t) = self.tag_data(sig(b"ncl2")) {
+            let pcs = match self.header.pcs {
+                DataColorSpace::Xyz => Some(PcsKind::Xyz),
+                DataColorSpace::Lab => Some(PcsKind::Lab),
+                _ => None,
+            };
+            let list = pcs
+                .ok_or(IccError::Unsupported("PCS other than XYZ / Lab"))
+                .and_then(|pcs| NamedColorList::parse(t, pcs));
+            // The tag is required of a NamedColor profile (§8.9); in any
+            // other class it is extra data the transforms do not use.
+            match list {
+                Ok(l) => self.named = Some(l),
+                Err(e) if self.header.class == ProfileClass::NamedColor => return Err(e),
+                Err(_) => {}
+            }
+        }
         Ok(())
+    }
+
+    /// The colour list of a NamedColor profile (`namedColor2Tag`,
+    /// §9.2.37), or of any profile that carries one.
+    pub fn named_colors(&self) -> Option<&NamedColorList> {
+        self.named.as_ref()
     }
 
     /// The decoded header.

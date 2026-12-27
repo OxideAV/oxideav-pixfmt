@@ -24,6 +24,10 @@ pub struct TransformOptions {
     /// [`TransformOptions::with_legacy_perceptual_black`]). Default:
     /// off.
     pub legacy_perceptual_black: bool,
+    /// Map the source's black onto the destination's (see
+    /// [`TransformOptions::with_black_point_compensation`]). Default:
+    /// off.
+    pub black_point_compensation: bool,
 }
 
 impl TransformOptions {
@@ -67,6 +71,39 @@ impl TransformOptions {
     /// version 4 black.
     pub fn with_legacy_perceptual_black(mut self, on: bool) -> Self {
         self.legacy_perceptual_black = on;
+        self
+    }
+
+    /// Black-point compensation for the media-relative colorimetric
+    /// intent: scale the connection space so that the source's black
+    /// lands on the darkest colour the destination can make, instead of
+    /// every source tone below the destination's black being clipped to
+    /// it.
+    ///
+    /// The scaling is the one ICC.1:2022 §6.3.4.3 prescribes for
+    /// adjusting a black point — "the white point should remain
+    /// unchanged and all other values should be mapped linearly in
+    /// XYZ" — with the blacks of the two profiles in place of the
+    /// clause's fixed ones: per component `X′ = g·X + (1 − g)·Xw`, `Xw`
+    /// the PCS white and `g = (1 − Yd) / (1 − Ys)` from the source and
+    /// destination black luminances `Ys`, `Yd`.
+    ///
+    /// ICC.1 does not say how a profile's black is found. Here it is
+    /// the luminance of what the profile returns for PCS black (PCS →
+    /// device → PCS through the intent's own transforms), or, for a
+    /// profile without a PCS → device transform, of the darkest corner
+    /// of its device space. Blacks are taken as neutral, so greys stay
+    /// grey. Matrix/TRC and grayTRC models have a zero black: between
+    /// two of them nothing changes.
+    ///
+    /// The other intents are not affected (perceptual transforms carry
+    /// their own black, §6.3.4.3 — see
+    /// [`Self::with_legacy_perceptual_black`] for older profiles; the
+    /// ICC-absolute white is not the PCS white). In a chain the blacks
+    /// are those of the first and the last profile; a chain with a
+    /// DeviceLink is not compensated. Off by default.
+    pub fn with_black_point_compensation(mut self, on: bool) -> Self {
+        self.black_point_compensation = on;
         self
     }
 
@@ -142,12 +179,18 @@ pub struct IccTransform {
     link: Option<Link>,
     /// Abstract / device profiles between `src` and `dst` (chains).
     mid: Vec<Mid>,
+    /// The whole of a chain that contains DeviceLinks (`src`, `dst` and
+    /// `mid` unused).
+    steps: Vec<Step>,
     /// ICC-absolute scaling `src_wtpt / dst_wtpt`, applied in PCSXYZ.
     abs_scale: Option<[f64; 3]>,
     /// §6.3.4.3 black adjustment out of the source / into the
     /// destination (perceptual tables of pre-version-4 profiles).
     lift_src_black: bool,
     drop_dst_black: bool,
+    /// Black-point compensation: per-component gain and offset in
+    /// PCSXYZ, applied ahead of the destination.
+    bpc: Option<([f64; 3], [f64; 3])>,
     in_ch: usize,
     out_ch: usize,
     in_space: DataColorSpace,
@@ -172,6 +215,70 @@ enum Mid {
         to: Box<ToPcs>,
         scale: Option<[f64; 3]>,
     },
+}
+
+/// One step of a chain that contains DeviceLink profiles. The value
+/// travelling through such a chain is either a PCS colour or a set of
+/// device values.
+#[derive(Clone, Debug)]
+enum Step {
+    /// Device values → PCS.
+    ToPcs(Box<ToPcs>),
+    /// PCS → device values, with the ICC-absolute rescaling into it.
+    FromPcs {
+        from: Box<FromPcs>,
+        scale: Option<[f64; 3]>,
+    },
+    /// A DeviceLink's or Abstract profile's table. `input` / `output`
+    /// name the PCS encoding when that side is the connection space
+    /// rather than plain device values.
+    Table {
+        table: Link,
+        input: Option<PcsKind>,
+        output: Option<PcsKind>,
+    },
+}
+
+/// What a chain holds between two of its profiles.
+#[derive(Clone, Copy)]
+enum Carried {
+    Nothing,
+    /// A PCS colour relative to this media white.
+    Pcs([f64; 3]),
+    /// Device values of this colour space.
+    Device(DataColorSpace),
+}
+
+/// The PCS encoding of a colour space that is a connection space.
+fn as_pcs(space: DataColorSpace) -> Option<PcsKind> {
+    match space {
+        DataColorSpace::Xyz => Some(PcsKind::Xyz),
+        DataColorSpace::Lab => Some(PcsKind::Lab),
+        _ => None,
+    }
+}
+
+/// The table of a DeviceLink: DToB0 when present and evaluable
+/// (§8.10.3 a), else AToB0, with its channel counts checked.
+fn link_table(
+    link: &IccProfile,
+    in_ch: usize,
+    out_ch: usize,
+    scheme: ClutInterpolation,
+) -> Result<Link, IccError> {
+    match &link.d2b[0] {
+        Some(m) if m.in_ch == in_ch && m.out_ch == out_ch => Ok(Link::Mpe(m.clone())),
+        _ => {
+            let mut lut = link.a2b[0]
+                .clone()
+                .ok_or(IccError::Unsupported("DeviceLink without AToB0"))?;
+            if lut.in_ch != in_ch || lut.out_ch != out_ch {
+                return Err(IccError::Malformed("AToB0 channel counts"));
+            }
+            lut.set_interpolation(scheme);
+            Ok(Link::Lut(lut))
+        }
+    }
 }
 
 /// Bring a PCS value of encoding `kind` to `want`, rescaling it in
@@ -600,6 +707,52 @@ impl FromPcs {
     }
 }
 
+/// The black of a profile, in PCSXYZ: what it returns for PCS black
+/// when it has a PCS → device transform (`from`: PCS → device → PCS),
+/// else the darkest corner of its device space — the lowest `Y` over
+/// the corners of the device cube (all of them up to eight channels,
+/// the two uniform ones beyond).
+fn profile_black(to: &ToPcs, from: Option<&FromPcs>, ch: usize) -> [f64; 3] {
+    let mut d = [0f64; 15];
+    if let Some(from) = from {
+        // PCS black is all zeros in PCSXYZ and in PCSLAB alike.
+        from.eval([0.0; 3], &mut d);
+        let (v, kind) = to.eval(&d[..ch], false);
+        let xyz = as_xyz(v, kind);
+        if xyz.iter().all(|c| c.is_finite()) {
+            return xyz;
+        }
+    }
+    let mut darkest = [0.0; 3];
+    let mut lowest = f64::INFINITY;
+    let corners: usize = if ch <= 8 { 1 << ch } else { 2 };
+    for k in 0..corners {
+        for (c, v) in d.iter_mut().enumerate().take(ch) {
+            let bit = if ch <= 8 { (k >> c) & 1 } else { k };
+            *v = bit as f64;
+        }
+        let (v, kind) = to.eval(&d[..ch], false);
+        let xyz = as_xyz(v, kind);
+        if xyz.iter().all(|c| c.is_finite()) && xyz[1] < lowest {
+            (lowest, darkest) = (xyz[1], xyz);
+        }
+    }
+    darkest
+}
+
+/// The §6.3.4.3 linear mapping in PCSXYZ that keeps the PCS white and
+/// takes a neutral of luminance `from` to one of luminance `to`, as
+/// per-component gain and offset; `None` when it is the identity.
+fn black_scaling(from: f64, to: f64) -> Option<([f64; 3], [f64; 3])> {
+    // A black is below mid grey, whatever a table claims.
+    let (from, to) = (from.clamp(0.0, 0.5), to.clamp(0.0, 0.5));
+    let gain = (1.0 - to) / (1.0 - from);
+    if (gain - 1.0).abs() < 1e-9 {
+        return None;
+    }
+    Some(([gain; 3], PCS_WHITE.map(|w| w * (1.0 - gain))))
+}
+
 /// The media white used for ICC-absolute scaling: the
 /// `mediaWhitePointTag`, except for Display-class profiles, whose media
 /// white is the PCS illuminant by definition (§9.2.36 "For displays,
@@ -652,6 +805,12 @@ impl IccTransform {
         let [first, middle @ .., last] = profiles else {
             return Err(IccError::Unsupported("a chain needs at least two profiles"));
         };
+        if profiles
+            .iter()
+            .any(|p| p.header.class == ProfileClass::DeviceLink)
+        {
+            return Self::chain_with_links(profiles, opts);
+        }
         for p in [first, last] {
             check_class(p)?;
             if p.header.class == ProfileClass::Abstract {
@@ -716,9 +875,6 @@ impl IccTransform {
                         output,
                     });
                 }
-                ProfileClass::DeviceLink => {
-                    return Err(IccError::Unsupported("DeviceLink profile inside a chain"));
-                }
                 _ => {
                     check_class(p)?;
                     let ch = device_channels(p)?;
@@ -747,20 +903,332 @@ impl IccTransform {
         };
         let lift_src_black = legacy(first, matches!(s, ToPcs::Lut { .. }));
         let drop_dst_black = legacy(last, matches!(d, FromPcs::Lut { .. }));
+        let bpc =
+            if opts.black_point_compensation && intent == RenderingIntent::RelativeColorimetric {
+                // Each end's black, through its own transforms both ways.
+                let mut src_back = FromPcs::build(first, intent, in_ch).ok();
+                let mut dst_back = ToPcs::build(last, intent, out_ch).ok();
+                if let Some(f) = &mut src_back {
+                    f.set_interpolation(scheme);
+                }
+                if let Some(t) = &mut dst_back {
+                    t.set_interpolation(scheme);
+                }
+                let from = profile_black(&s, src_back.as_ref(), in_ch);
+                let to = match &dst_back {
+                    Some(t) => profile_black(t, Some(&d), out_ch),
+                    None => [0.0; 3],
+                };
+                black_scaling(from[1], to[1])
+            } else {
+                None
+            };
         Ok(Self {
             src: s,
             dst: d,
             link: None,
             mid,
+            steps: Vec::new(),
             abs_scale,
             lift_src_black,
             drop_dst_black,
+            bpc,
             in_ch,
             out_ch,
             in_space: first.header.color_space,
             out_space: last.header.color_space,
             threads: opts.threads.max(1),
         })
+    }
+
+    /// The colours of a NamedColor profile (§8.9) as device values of
+    /// `dst`: every colour's PCS coordinates run through `dst`'s PCS →
+    /// device transform for the options' intent. Returns
+    /// `dst` channels per colour, normalised to `[0, 1]`, in list
+    /// order.
+    ///
+    /// This is the approximation §8.9 describes for a device other than
+    /// the one the list was made for; on that device the list's own
+    /// coordinates ([`NamedColorList::device`](super::NamedColorList::device))
+    /// are exact. The stored values are media-relative; under the
+    /// ICC-absolute intent they are rescaled by the two profiles' media
+    /// whites (§6.2.3).
+    pub fn named_colors_to_device(
+        named: &IccProfile,
+        dst: &IccProfile,
+        opts: TransformOptions,
+    ) -> Result<Vec<f64>, IccError> {
+        let list = named
+            .named
+            .as_ref()
+            .ok_or(IccError::Unsupported("profile without a namedColor2Tag"))?;
+        check_class(dst)?;
+        if dst.header.class == ProfileClass::Abstract {
+            return Err(IccError::Unsupported("Abstract profile as an endpoint"));
+        }
+        let ch = device_channels(dst)?;
+        let mut from = FromPcs::build(dst, opts.intent, ch)?;
+        from.set_interpolation(opts.interpolation);
+        let scale = if opts.intent == RenderingIntent::AbsoluteColorimetric {
+            let w = match &from {
+                FromPcs::Mpe { absolute: true, .. } => PCS_WHITE,
+                _ => absolute_white(dst),
+            };
+            if w.iter().any(|&v| v <= 0.0) {
+                return Err(IccError::Malformed("media white point"));
+            }
+            let cur = named.white_point.unwrap_or(PCS_WHITE);
+            let k = [cur[0] / w[0], cur[1] / w[1], cur[2] / w[2]];
+            (k != [1.0; 3]).then_some(k)
+        } else {
+            None
+        };
+        let mut out = vec![0f64; list.len() * ch];
+        let mut dev = [0f64; 15];
+        for (i, o) in out.chunks_exact_mut(ch.max(1)).enumerate() {
+            let Some((v, kind)) = list.pcs_value(i) else {
+                break;
+            };
+            from.eval(connect(v, kind, from.wants(), scale), &mut dev);
+            o.copy_from_slice(&dev[..ch]);
+        }
+        Ok(out)
+    }
+
+    /// A chain with DeviceLink profiles in it (§8.6): built as a list
+    /// of steps over a value that is either a PCS colour or a set of
+    /// device values.
+    fn chain_with_links(
+        profiles: &[&IccProfile],
+        opts: TransformOptions,
+    ) -> Result<Self, IccError> {
+        let intent = opts.intent;
+        let scheme = opts.interpolation;
+        let absolute = intent == RenderingIntent::AbsoluteColorimetric;
+        let mismatch = IccError::Unsupported("adjacent profiles of a chain do not connect");
+        let mut steps = Vec::new();
+        let mut carried = Carried::Nothing;
+        let (mut in_ch, mut in_space) = (0, DataColorSpace::Xyz);
+        let (mut out_ch, mut out_space) = (0, DataColorSpace::Xyz);
+        for (i, p) in profiles.iter().enumerate() {
+            let is_last = i + 1 == profiles.len();
+            let space = p.header.color_space;
+            match p.header.class {
+                ProfileClass::NamedColor => {
+                    return Err(IccError::Unsupported("NamedColor profile"));
+                }
+                ProfileClass::DeviceLink => {
+                    let target = p.header.pcs;
+                    let ic = device_channels(p)?;
+                    let oc = target
+                        .channels()
+                        .ok_or(IccError::Unsupported("unknown output colour space"))?;
+                    let input = match carried {
+                        Carried::Nothing => {
+                            (in_ch, in_space) = (ic, space);
+                            None
+                        }
+                        Carried::Device(s) if s == space => None,
+                        Carried::Device(_) => return Err(mismatch),
+                        // A link that starts in a connection space takes
+                        // the PCS colour.
+                        Carried::Pcs(_) => Some(as_pcs(space).ok_or(mismatch.clone())?),
+                    };
+                    // Its output is a PCS colour only for a profile that
+                    // follows and reads one.
+                    let output = if is_last { None } else { as_pcs(target) };
+                    steps.push(Step::Table {
+                        table: link_table(p, ic, oc, scheme)?,
+                        input,
+                        output,
+                    });
+                    carried = match (output, carried) {
+                        (Some(_), Carried::Pcs(w)) => Carried::Pcs(w),
+                        (Some(_), _) => Carried::Pcs(PCS_WHITE),
+                        (None, _) => Carried::Device(target),
+                    };
+                    (out_ch, out_space) = (oc, target);
+                }
+                ProfileClass::Abstract => {
+                    let Carried::Pcs(_) = carried else {
+                        return Err(IccError::Unsupported("Abstract profile as an endpoint"));
+                    };
+                    if is_last {
+                        return Err(IccError::Unsupported("Abstract profile as an endpoint"));
+                    }
+                    let input =
+                        as_pcs(space).ok_or(IccError::Malformed("Abstract profile input space"))?;
+                    let output = pcs_kind(p)?;
+                    let table = match &p.d2b[0] {
+                        Some(m) if m.in_ch == 3 && m.out_ch == 3 => Link::Mpe(m.clone()),
+                        _ => {
+                            let mut l = p.a2b[0]
+                                .clone()
+                                .ok_or(IccError::Unsupported("Abstract profile without AToB0"))?;
+                            if l.in_ch != 3 || l.out_ch != 3 {
+                                return Err(IccError::Malformed("AToB0 channel counts"));
+                            }
+                            l.set_interpolation(scheme);
+                            Link::Lut(l)
+                        }
+                    };
+                    steps.push(Step::Table {
+                        table,
+                        input: Some(input),
+                        output: Some(output),
+                    });
+                }
+                _ => {
+                    let ch = device_channels(p)?;
+                    let white = |to: &ToPcs| match to {
+                        ToPcs::Mpe { absolute: true, .. } => PCS_WHITE,
+                        _ => absolute_white(p),
+                    };
+                    let reads_device = match carried {
+                        Carried::Nothing => {
+                            (in_ch, in_space) = (ch, space);
+                            true
+                        }
+                        Carried::Device(s) if s == space => true,
+                        Carried::Device(_) => return Err(mismatch),
+                        Carried::Pcs(_) => false,
+                    };
+                    if reads_device {
+                        if is_last {
+                            return Err(IccError::Unsupported(
+                                "a chain cannot end in the connection space",
+                            ));
+                        }
+                        let mut to = ToPcs::build(p, intent, ch)?;
+                        to.set_interpolation(scheme);
+                        carried = Carried::Pcs(white(&to));
+                        steps.push(Step::ToPcs(Box::new(to)));
+                        continue;
+                    }
+                    let Carried::Pcs(cur) = carried else {
+                        unreachable!()
+                    };
+                    let mut from = FromPcs::build(p, intent, ch)?;
+                    from.set_interpolation(scheme);
+                    let scale = if absolute {
+                        let w = match &from {
+                            FromPcs::Mpe { absolute: true, .. } => PCS_WHITE,
+                            _ => absolute_white(p),
+                        };
+                        if w.iter().any(|&v| v <= 0.0) {
+                            return Err(IccError::Malformed("media white point"));
+                        }
+                        let k = [cur[0] / w[0], cur[1] / w[1], cur[2] / w[2]];
+                        (k != [1.0; 3]).then_some(k)
+                    } else {
+                        None
+                    };
+                    steps.push(Step::FromPcs {
+                        from: Box::new(from),
+                        scale,
+                    });
+                    (out_ch, out_space) = (ch, space);
+                    carried = Carried::Device(space);
+                    // The colours pass through a device profile in the
+                    // middle and come back to the PCS, unless a
+                    // DeviceLink for this very device follows.
+                    let feeds_link = profiles.get(i + 1).is_some_and(|n| {
+                        n.header.class == ProfileClass::DeviceLink && n.header.color_space == space
+                    });
+                    if !is_last && !feeds_link {
+                        let mut to = ToPcs::build(p, intent, ch)?;
+                        to.set_interpolation(scheme);
+                        carried = Carried::Pcs(white(&to));
+                        steps.push(Step::ToPcs(Box::new(to)));
+                    }
+                }
+            }
+        }
+        if !matches!(carried, Carried::Device(_)) {
+            return Err(IccError::Unsupported(
+                "a chain cannot end in the connection space",
+            ));
+        }
+        let id = Curve::Identity;
+        Ok(Self {
+            src: ToPcs::Gray {
+                curve: id.clone(),
+                pcs: PcsKind::Xyz,
+            },
+            dst: FromPcs::Gray {
+                curve: id,
+                pcs: PcsKind::Xyz,
+            },
+            link: None,
+            mid: Vec::new(),
+            steps,
+            abs_scale: None,
+            lift_src_black: false,
+            drop_dst_black: false,
+            bpc: None,
+            in_ch,
+            out_ch,
+            in_space,
+            out_space,
+            threads: opts.threads.max(1),
+        })
+    }
+
+    /// Run a chain built by [`Self::chain_with_links`].
+    fn run_steps(&self, input: &[f64], output: &mut [f64]) {
+        let mut dev = [0f64; 16];
+        let mut next = [0f64; 16];
+        for (d, v) in dev.iter_mut().zip(input).take(self.in_ch) {
+            *d = *v;
+        }
+        let (mut v, mut kind) = ([0.0; 3], PcsKind::Xyz);
+        for step in &self.steps {
+            match step {
+                Step::ToPcs(to) => (v, kind) = to.eval(&dev, false),
+                Step::FromPcs { from, scale } => {
+                    from.eval(connect(v, kind, from.wants(), *scale), &mut dev);
+                }
+                Step::Table {
+                    table,
+                    input,
+                    output,
+                } => {
+                    let lut_kind = match table {
+                        Link::Lut(l) => Some(l.kind),
+                        _ => None,
+                    };
+                    if let Some(want) = input {
+                        let x = connect(v, kind, *want, None);
+                        // An integer table reads the encoded PCS, a
+                        // float one the PCS values themselves.
+                        let x = match lut_kind {
+                            Some(k) => pcs::encode_pcs(*want, k, x).map(|c| c.clamp(0.0, 1.0)),
+                            None => x,
+                        };
+                        dev[..3].copy_from_slice(&x);
+                    }
+                    match table {
+                        Link::Lut(l) => l.eval(&dev, &mut next),
+                        Link::Mpe(m) => m.eval(&dev, &mut next),
+                        Link::Baked(b) => b.eval(&dev, &mut next),
+                    }
+                    match output {
+                        Some(k) => {
+                            let y = [next[0], next[1], next[2]];
+                            v = match lut_kind {
+                                Some(lk) => pcs::decode_pcs(*k, lk, y),
+                                None => y,
+                            };
+                            kind = *k;
+                        }
+                        None => dev = next,
+                    }
+                }
+            }
+        }
+        for (o, d) in output.iter_mut().zip(dev).take(self.out_ch) {
+            *o = d;
+        }
     }
 
     /// The single transform of a DeviceLink profile (§8.6): its DToB0
@@ -784,20 +1252,7 @@ impl IccTransform {
             .pcs
             .channels()
             .ok_or(IccError::Unsupported("unknown output colour space"))?;
-        let lut = match &link.d2b[0] {
-            Some(m) if m.in_ch == in_ch && m.out_ch == out_ch => Link::Mpe(m.clone()),
-            _ => {
-                let lut = link.a2b[0]
-                    .clone()
-                    .ok_or(IccError::Unsupported("DeviceLink without AToB0"))?;
-                if lut.in_ch != in_ch || lut.out_ch != out_ch {
-                    return Err(IccError::Malformed("AToB0 channel counts"));
-                }
-                let mut lut = lut;
-                lut.set_interpolation(opts.interpolation);
-                Link::Lut(lut)
-            }
-        };
+        let lut = link_table(link, in_ch, out_ch, opts.interpolation)?;
         // Placeholders: never evaluated while `link` is set.
         let id = Curve::Identity;
         Ok(Self {
@@ -811,9 +1266,11 @@ impl IccTransform {
             },
             link: Some(lut),
             mid: Vec::new(),
+            steps: Vec::new(),
             abs_scale: None,
             lift_src_black: false,
             drop_dst_black: false,
+            bpc: None,
             in_ch,
             out_ch,
             in_space: link.header.color_space,
@@ -886,6 +1343,7 @@ impl IccTransform {
         }
         let mut out = self.clone();
         out.mid.clear();
+        out.steps.clear();
         out.link = Some(Link::Baked(Baked {
             grid: grid_points,
             in_ch: ic,
@@ -945,6 +1403,10 @@ impl IccTransform {
             }
             None => {}
         }
+        if !self.steps.is_empty() {
+            self.run_steps(input, output);
+            return;
+        }
         let (mut v, mut kind) = self.src.eval(input, pre);
         if self.lift_src_black {
             (v, kind) = (lift_black(as_xyz(v, kind)), PcsKind::Xyz);
@@ -978,6 +1440,15 @@ impl IccTransform {
         }
         if self.drop_dst_black {
             (v, kind) = (drop_black(as_xyz(v, kind)), PcsKind::Xyz);
+        }
+        if let Some((gain, offset)) = &self.bpc {
+            let x = as_xyz(v, kind);
+            v = [
+                x[0] * gain[0] + offset[0],
+                x[1] * gain[1] + offset[1],
+                x[2] * gain[2] + offset[2],
+            ];
+            kind = PcsKind::Xyz;
         }
         let v = connect(v, kind, self.dst.wants(), self.abs_scale);
         self.dst.eval(v, output);
@@ -1056,6 +1527,7 @@ impl IccTransform {
         let curves = match &self.link {
             Some(Link::Lut(l)) => l.first_curves()?,
             Some(Link::Mpe(_) | Link::Baked(_)) => return None,
+            None if !self.steps.is_empty() => return None,
             None => self.src.first_curves()?,
         };
         Some(

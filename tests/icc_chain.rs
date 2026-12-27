@@ -319,3 +319,155 @@ fn three_profile_chain_matches_magick() {
     eprintln!("sRGB → BT.2020 → Adobe RGB chain vs magick: max {worst} codes");
     assert!(worst <= 8, "{worst}");
 }
+
+/// A DeviceLink `space → target` whose AToB0 is an `mAB ` with only B
+/// curves.
+fn link(space: DataColorSpace, target: DataColorSpace, curves: [Curve; 3]) -> IccProfile {
+    IccProfileBuilder::new(ProfileClass::DeviceLink, space, target)
+        .with_tag(
+            sig(b"A2B0"),
+            IccProfileBuilder::b_curves_lut_tag(true, &curves),
+        )
+        .build_profile()
+        .unwrap()
+}
+
+fn gammas(r: f64, g: f64, b: f64) -> [Curve; 3] {
+    [Curve::Gamma(r), Curve::Gamma(g), Curve::Gamma(b)]
+}
+
+#[test]
+fn device_links_chain_with_each_other_and_with_device_profiles() {
+    let rgb = DataColorSpace::Rgb;
+    let a = link(rgb, rgb, gammas(1.5, 0.75, 2.0));
+    let b = link(rgb, rgb, gammas(0.5, 1.25, 1.0));
+    let srgb = IccProfile::srgb();
+    let p3 = IccProfile::display_p3();
+    let la = IccTransform::device_link(&a).unwrap();
+    let lb = IccTransform::device_link(&b).unwrap();
+    for intent in INTENTS {
+        let pair = IccTransform::new(&srgb, &p3, intent).unwrap();
+        let two = IccTransform::chain(&[&a, &b], opts(intent)).unwrap();
+        let after = IccTransform::chain(&[&srgb, &p3, &a], opts(intent)).unwrap();
+        let before = IccTransform::chain(&[&a, &srgb, &p3], opts(intent)).unwrap();
+        let around = IccTransform::chain(&[&a, &srgb, &p3, &b], opts(intent)).unwrap();
+        let within = IccTransform::chain(&[&srgb, &p3, &a, &p3, &srgb], opts(intent)).unwrap();
+        let back = IccTransform::new(&p3, &srgb, intent).unwrap();
+        for t in [&two, &after, &before, &around, &within] {
+            assert_eq!((t.input_channels(), t.output_channels()), (3, 3));
+            assert_eq!(t.output_color_space(), rgb);
+        }
+        for px in probes() {
+            let cases = [
+                (run(&two, px), run(&lb, run(&la, px))),
+                (run(&after, px), run(&la, run(&pair, px))),
+                (run(&before, px), run(&pair, run(&la, px))),
+                (run(&around, px), run(&lb, run(&pair, run(&la, px)))),
+                (run(&within, px), run(&back, run(&la, run(&pair, px)))),
+            ];
+            for (n, (got, want)) in cases.iter().enumerate() {
+                for c in 0..3 {
+                    assert!(
+                        (got[c] - want[c]).abs() < 1e-9,
+                        "case {n} {intent:?} {px:?}: {got:?} vs {want:?}"
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn a_device_link_into_or_out_of_the_connection_space_joins_a_chain() {
+    let (rgb, lab) = (DataColorSpace::Rgb, DataColorSpace::Lab);
+    let id = || [Curve::Identity, Curve::Identity, Curve::Identity];
+    let srgb = IccProfile::srgb();
+    let labp = IccProfile::lab_d50();
+    let intent = RenderingIntent::RelativeColorimetric;
+    // "RGB" values that are really encoded PCSLAB, into a display.
+    let to_pcs = link(rgb, lab, id());
+    let t = IccTransform::chain(&[&to_pcs, &srgb], opts(intent)).unwrap();
+    let want = IccTransform::new(&labp, &srgb, intent).unwrap();
+    // PCSLAB out of a display, through a link that starts in PCSLAB.
+    let from_pcs = link(lab, rgb, id());
+    let u = IccTransform::chain(&[&srgb, &from_pcs], opts(intent)).unwrap();
+    let want_u = IccTransform::new(&srgb, &labp, intent).unwrap();
+    for px in probes() {
+        let (got, w) = (run(&t, px), run(&want, px));
+        let (got_u, w_u) = (run(&u, px), run(&want_u, px));
+        for c in 0..3 {
+            assert!((got[c] - w[c]).abs() < 1e-9, "{px:?}: {got:?} vs {w:?}");
+            assert!(
+                (got_u[c] - w_u[c]).abs() < 1e-9,
+                "{px:?}: {got_u:?} vs {w_u:?}"
+            );
+        }
+    }
+    // A link straight after the link that produced its input space.
+    let v = IccTransform::chain(&[&to_pcs, &from_pcs], opts(intent)).unwrap();
+    for px in probes() {
+        let got = run(&v, px);
+        for c in 0..3 {
+            assert!((got[c] - px[c]).abs() < 1e-9, "{px:?}: {got:?}");
+        }
+    }
+}
+
+#[test]
+fn chains_with_device_links_reject_profiles_that_do_not_connect() {
+    let (rgb, cmy) = (DataColorSpace::Rgb, DataColorSpace::Cmy);
+    let id = || [Curve::Identity, Curve::Identity, Curve::Identity];
+    let a = link(rgb, rgb, id());
+    let srgb = IccProfile::srgb();
+    let gray = IccProfile::gray(&Curve::Gamma(2.2));
+    let o = opts(RenderingIntent::Perceptual);
+    let unsupported =
+        |r: Result<IccTransform, IccError>| matches!(r, Err(IccError::Unsupported(_)));
+    // A device profile cannot end a chain on its device side.
+    assert!(unsupported(IccTransform::chain(&[&a, &srgb], o)));
+    // A link for another device than the one before it.
+    assert!(unsupported(IccTransform::chain(&[&gray, &a], o)));
+    assert!(unsupported(IccTransform::chain(&[&srgb, &gray, &a], o)));
+    let to_cmy = link(rgb, cmy, id());
+    assert!(unsupported(IccTransform::chain(&[&to_cmy, &a], o)));
+    assert!(unsupported(IccTransform::chain(
+        &[&to_cmy, &srgb, &srgb],
+        o
+    )));
+    // An Abstract profile needs a PCS colour.
+    let abs = abstract_lab([Curve::Identity, Curve::Identity, Curve::Identity]);
+    assert!(unsupported(IccTransform::chain(&[&a, &abs, &srgb], o)));
+    assert!(unsupported(IccTransform::chain(&[&abs, &a], o)));
+}
+
+#[test]
+fn a_chain_with_a_device_link_runs_buffers_and_tabulates() {
+    let rgb = DataColorSpace::Rgb;
+    let a = link(rgb, rgb, gammas(1.5, 0.75, 2.0));
+    let srgb = IccProfile::srgb();
+    let p3 = IccProfile::display_p3();
+    let o = opts(RenderingIntent::RelativeColorimetric).with_threads(3);
+    let t = IccTransform::chain(&[&srgb, &p3, &a], o).unwrap();
+    let src: Vec<u16> = (0..3 * 5000u32)
+        .map(|i| (i.wrapping_mul(2_654_435_761) >> 16) as u16)
+        .collect();
+    let mut exact = vec![0u16; src.len()];
+    t.transform_u16(&src, &mut exact).unwrap();
+    for (s, d) in src.as_chunks::<3>().0.iter().zip(exact.as_chunks::<3>().0) {
+        let got = run(&t, s.map(|v| v as f64 / 65535.0));
+        for c in 0..3 {
+            assert_eq!((got[c].clamp(0.0, 1.0) * 65535.0).round() as u16, d[c]);
+        }
+    }
+    let table = t.precompute(33).unwrap();
+    assert!(table.is_precomputed());
+    let mut approx = vec![0u16; src.len()];
+    table.transform_u16(&src, &mut approx).unwrap();
+    let worst = exact
+        .iter()
+        .zip(&approx)
+        .map(|(a, b)| a.abs_diff(*b))
+        .max()
+        .unwrap();
+    assert!(worst < 1200, "{worst}");
+}

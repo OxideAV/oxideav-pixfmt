@@ -171,6 +171,43 @@ impl IccProfileBuilder {
         v
     }
 
+    /// Encode a `namedColor2Type` element (§10.17 Table 66): every
+    /// colour is a root name (at most 31 ASCII bytes are kept), its
+    /// 16-bit PCS coordinates (PCSXYZ or legacy PCSLAB, by the profile's
+    /// PCS) and `device_coords` 16-bit device coordinates (missing ones
+    /// are written as zero, extra ones dropped).
+    pub fn named_color2_tag(
+        vendor_flags: u32,
+        prefix: &str,
+        suffix: &str,
+        device_coords: usize,
+        colors: &[(&str, [u16; 3], &[u16])],
+    ) -> Vec<u8> {
+        fn name(v: &mut Vec<u8>, s: &str) {
+            let mut field = [0u8; 32];
+            for (d, b) in field[..31].iter_mut().zip(s.bytes()) {
+                *d = if b.is_ascii() { b } else { b'?' };
+            }
+            v.extend_from_slice(&field);
+        }
+        let mut v = b"ncl2\0\0\0\0".to_vec();
+        v.extend_from_slice(&vendor_flags.to_be_bytes());
+        v.extend_from_slice(&(colors.len() as u32).to_be_bytes());
+        v.extend_from_slice(&(device_coords as u32).to_be_bytes());
+        name(&mut v, prefix);
+        name(&mut v, suffix);
+        for (root, pcs, device) in colors {
+            name(&mut v, root);
+            for c in pcs {
+                v.extend_from_slice(&c.to_be_bytes());
+            }
+            for k in 0..device_coords {
+                v.extend_from_slice(&device.get(k).copied().unwrap_or(0).to_be_bytes());
+            }
+        }
+        v
+    }
+
     /// Serialise the profile.
     pub fn build(&self) -> Vec<u8> {
         let n = self.tags.len();

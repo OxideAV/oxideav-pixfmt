@@ -44,6 +44,12 @@ fn raw_kind(cs: DataColorSpace) -> &'static str {
     }
 }
 
+thread_local! {
+    /// Ask the validator (and our transform) for black-point
+    /// compensation.
+    static BPC: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
 /// Run `magick` on 16-bit big-endian samples.
 fn magick_profile(
     input: &[u16],
@@ -73,6 +79,9 @@ fn magick_profile(
     .arg(a);
     if let Some(i) = intent {
         cmd.args(["-intent", i]);
+    }
+    if BPC.with(|b| b.get()) {
+        cmd.arg("-black-point-compensation");
     }
     cmd.arg("-profile")
         .arg(b)
@@ -164,7 +173,8 @@ fn compare_with(
     let theirs = magick_profile(&input, src_cs, dst_cs, a, b, Some(iname));
     let opts = TransformOptions::new()
         .with_intent(intent)
-        .with_interpolation(interpolation);
+        .with_interpolation(interpolation)
+        .with_black_point_compensation(BPC.with(|b| b.get()));
     let t = IccTransform::with_options(src, dst, opts).expect("transform");
     let mut ours = vec![0u16; theirs.len()];
     t.transform_u16(&input, &mut ours).unwrap();
@@ -401,4 +411,83 @@ fn cmyk_clut_nodes_match_magick() {
         worst_code <= 2,
         "max code difference on CLUT nodes: {worst_code}"
     );
+}
+
+/// Black-point compensation (media-relative colorimetric) against the
+/// validator's `-black-point-compensation`, into and out of the
+/// system's CLUT printer profile.
+#[test]
+fn black_point_compensation_matches_magick() {
+    if !magick_available() || !Path::new(SYS).exists() {
+        eprintln!("magick or system profiles not found; skipping");
+        return;
+    }
+    let load = |n: &str| {
+        let p = Path::new(SYS).join(n);
+        let prof = IccProfile::parse(&std::fs::read(&p).ok()?).ok()?;
+        Some((p, prof))
+    };
+    let (Some((pc, cmyk)), Some((ps, srgb)), Some((pg, gray))) = (
+        load("Generic CMYK Profile.icc"),
+        load("sRGB Profile.icc"),
+        load("Generic Gray Gamma 2.2 Profile.icc"),
+    ) else {
+        eprintln!("system profiles not found; skipping");
+        return;
+    };
+    let intent = RenderingIntent::RelativeColorimetric;
+    let run = |a: &IccProfile, pa: &Path, b: &IccProfile, pb: &Path, on: bool| {
+        BPC.with(|f| f.set(on));
+        // The scheme that matches the validator on each table (see
+        // `system_profiles_match_magick`): simplex on the 4-D table
+        // out of the printer profile, multilinear into it.
+        let scheme = if a.header().color_space == DataColorSpace::Cmyk {
+            ClutInterpolation::Tetrahedral
+        } else {
+            ClutInterpolation::Multilinear
+        };
+        let s = compare_with(a, b, intent, pa, pb, scheme);
+        BPC.with(|f| f.set(false));
+        s
+    };
+    for (name, a, pa, b, pb, max, mean) in [
+        ("sRGB -> CMYK", &srgb, &ps, &cmyk, &pc, 0.1, 0.02),
+        ("CMYK -> sRGB", &cmyk, &pc, &srgb, &ps, 1.0, 0.1),
+        ("Gray -> CMYK", &gray, &pg, &cmyk, &pc, 0.1, 0.02),
+        ("CMYK -> Gray", &cmyk, &pc, &gray, &pg, 0.5, 0.05),
+        ("sRGB -> Gray", &srgb, &ps, &gray, &pg, 0.05, 0.01),
+    ] {
+        let s = run(a, pa, b, pb, true);
+        eprintln!("{name} with BPC: max {:.4} mean {:.4}", s.max, s.mean);
+        assert!(
+            s.max < max && s.mean < mean,
+            "{name}: {} / {}",
+            s.max,
+            s.mean
+        );
+    }
+    // The validator's compensation does something here: against it, our
+    // uncompensated transform is far off.
+    BPC.with(|f| f.set(true));
+    let input = probes(4);
+    let theirs = magick_profile(
+        &input,
+        DataColorSpace::Cmyk,
+        DataColorSpace::Rgb,
+        &pc,
+        &ps,
+        Some("Relative"),
+    );
+    BPC.with(|f| f.set(false));
+    let plain = IccTransform::new(&cmyk, &srgb, intent).unwrap();
+    let mut ours = vec![0u16; theirs.len()];
+    plain.transform_u16(&input, &mut ours).unwrap();
+    let apart = ours
+        .iter()
+        .zip(&theirs)
+        .map(|(a, b)| a.abs_diff(*b))
+        .max()
+        .unwrap();
+    eprintln!("uncompensated vs the validator's compensated: {apart} codes apart");
+    assert!(apart > 1500, "{apart}");
 }
