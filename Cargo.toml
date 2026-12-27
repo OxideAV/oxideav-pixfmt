@@ -28,7 +28,7 @@ bench = ["dep:criterion"]
 icc = []
 
 [dependencies]
-oxideav-core = "0.1.41"
+oxideav-core = "0.3"
 criterion = { version = "0.8", optional = true }
 
 [[bench]]
