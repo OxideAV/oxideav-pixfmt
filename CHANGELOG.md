@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.1.15](https://github.com/OxideAV/oxideav-pixfmt/compare/v0.1.14...v0.1.15) - 2026-12-27
+
+### Other
+
+- measured figures of the matrix/TRC table route
+- table route for matrix/TRC transforms on integer buffers; docs
+- NamedColor profiles, DeviceLinks inside chains, black-point compensation
+
 ### Added
 
 - *(icc)* NamedColor profiles (ICC.1:2022 §8.9): the `namedColor2Type` list (§10.17 Table 66) is parsed into `NamedColorList` — `IccProfile::named_colors()`; prefix / suffix, `root_name` / `name` / `find`, `pcs_encoded` / `lab` / `xyz` (PCSXYZ or the legacy 16-bit PCSLAB of Tables 42 / 43), `device` coordinates. The colour count and the device coordinate count are checked against the tag's own size before anything is allocated. `IccTransform::named_colors_to_device(&named, &dst, opts)` renders the list through another profile's PCS → device transform; `IccProfileBuilder::named_color2_tag` writes the tag. `tests/icc_named.rs` (#15)
