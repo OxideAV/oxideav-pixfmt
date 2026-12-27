@@ -38,11 +38,18 @@
 //!   ([`IccTransform::precompute`]);
 //! - a small profile writer and synthesized matrix/TRC profiles of the
 //!   sRGB, Display P3, Adobe RGB (1998), BT.2020 and ProPhoto shapes
-//!   ([`IccProfileBuilder`], [`IccProfile::srgb`] …).
-//!
-//! Not covered (see the crate README): black-point compensation (its
-//! algorithm is ISO 18619, not part of ICC.1), NamedColor profiles,
-//! DeviceLink profiles as chain members.
+//!   ([`IccProfileBuilder`], [`IccProfile::srgb`] …);
+//! - NamedColor profiles (§8.9): the `namedColor2Type` list
+//!   ([`NamedColorList`], [`IccProfile::named_colors`]) and its colours
+//!   on another device ([`IccTransform::named_colors_to_device`]);
+//! - DeviceLink profiles (§8.6), alone
+//!   ([`IccTransform::device_link`]) or anywhere in a chain;
+//! - opt-in black-point compensation for the media-relative
+//!   colorimetric intent
+//!   ([`TransformOptions::with_black_point_compensation`]): the
+//!   §6.3.4.3 black scaling between the two profiles' own blacks. ISO
+//!   18619, the standard dedicated to black-point compensation, is not
+//!   a source of this module.
 //!
 //! Apart from the `VideoFrame` glue and the execution-budget hook
 //! ([`TransformOptions::with_execution`]) the module depends on nothing
@@ -56,6 +63,7 @@ mod mpe;
 mod named;
 mod pcs;
 mod profile;
+mod shaper;
 mod transform;
 
 pub use build::IccProfileBuilder;

@@ -693,12 +693,14 @@ t.transform_u16(&rgb16, &mut cmyk16)?;                  // also _u8, _f32, trans
 | perceptual black | opt-in `TransformOptions::with_legacy_perceptual_black(true)`: the §6.3.4.3 adjustment `Xp = Xt·(1 − Xb / Xi) + Xb` (Table 16 black, PCS white fixed) out of / into the perceptual tables of pre-version-4 profiles |
 | float tags | `DToB0..3` / `BToD0..3` (`mpet`, §10.16): segmented curves (`parf` types 0–2, `samf`), `matf`, float `clut`, `bACS` / `eACS`; unclipped, ahead of the integer tags (§8.10.2 a); DToB3 / BToD3 already ICC-absolute); an unknown element sends the profile back to its integer tags; `has_float_to_pcs` / `has_float_from_pcs` |
 | chains | `IccTransform::chain(&[&a, &abstract, &proof, &b], opts)`: Abstract profiles (§8.8; DToB0 / AToB0 PCS → PCS, Lab or XYZ in and out) and device profiles passed through in the middle; ICC-absolute rescales at every step into a device profile |
-| DeviceLink | `IccTransform::device_link(&p)` runs a link's `DToB0` (§8.10.3 a) or `AToB0` directly (§8.6) |
+| DeviceLink | `IccTransform::device_link(&p)` runs a link's `DToB0` (§8.10.3 a) or `AToB0` directly (§8.6); in a chain a link may stand anywhere: first (`[&link, &link2]`, `[&link, &printer, &display]` — the profile after it reads the link's output device), last (`[&camera, &printer, &link]`) or in between, and a link that starts or ends in `Lab ` / `XYZ ` connects to the PCS; profiles that do not connect are `IccError::Unsupported` |
+| black-point compensation | opt-in `TransformOptions::with_black_point_compensation(true)`, media-relative colorimetric intent: the §6.3.4.3 linear scaling in PCSXYZ (white fixed) taking the source profile's black to the destination's; a profile's black is what it returns for PCS black (PCS → device → PCS), or its darkest device corner when it has no PCS → device transform |
+| named colours | NamedColor profiles (§8.9): `IccProfile::named_colors()` gives the `ncl2` list (§10.17) — prefix / suffix, root and full names, `find(name)`, PCS values as stored, as PCSLAB or PCSXYZ (legacy 16-bit PCSLAB of Tables 42/43), the device coordinates when present; `IccTransform::named_colors_to_device(&named, &dst, opts)` renders the whole list on another device; the count is bounded by the tag's own size |
 | frames | `icc::transform_frame` over packed `Gray8` / `Ya8` / `Gray16Le` / `Ya16Le` / `GrayF32Le` / `Rgb24` / `Rgba` / `Rgb48Le` / `Rgba64Le` / `RgbF32Le` / `RgbaF32Le` / `Cmyk` / `CmykInverted` (alpha carried or synthesised, the ICC blob replaced); `icc::frame_profile` parses a frame's `BlobKind::ICC` |
 | CLUT interpolation | `TransformOptions::with_interpolation`: `ClutInterpolation::Multilinear` (default, all `2^n` cell corners) or `Tetrahedral` (simplex: `n + 1` corners along the cell diagonal, for any number of inputs) on `mft1` / `mft2` / `mAB ` / `mBA ` tables; both reproduce grid points exactly |
 | precomputed tables | `IccTransform::precompute(grid)`: any transform (matrix/TRC, CLUT, float tags, chains, DeviceLinks; 1–4 input channels) sampled on a regular grid into an in-memory device link, then run by simplex interpolation on `f32` — 8-bit, 16-bit and float buffers; `is_precomputed()` |
-| speed | first-stage curves tabulated per input code on 8-bit and large 16-bit buffers; `TransformOptions::with_threads(n)` / `with_execution(&ExecutionContext)` split buffers over scoped threads with identical output (serial by default) |
-| writing | `IccProfileBuilder` (header, tag table, `XYZ `, `curv` / `para`, `mluc`, `sf32`, B-curve `mAB ` / `mBA `) |
+| speed | matrix/TRC → matrix/TRC on 8- and 16-bit buffers runs through tables kept in the transform (decode per input code, output code found among the destination curve's values at the code boundaries — the codes of the per-pixel route, without evaluating an inverse curve); elsewhere first-stage curves tabulated per input code on 8-bit and large 16-bit buffers; `TransformOptions::with_threads(n)` / `with_execution(&ExecutionContext)` split buffers over scoped threads with identical output (serial by default) |
+| writing | `IccProfileBuilder` (header, tag table, `XYZ `, `curv` / `para`, `mluc`, `sf32`, B-curve `mAB ` / `mBA `, `ncl2`) |
 | built-in profiles | `srgb()`, `display_p3()`, `adobe_rgb()`, `rec2020()`, `prophoto()` (v4 matrix/TRC, Bradford-adapted to D50 per Annex E), `gray(curve)`, `lab_d50()` |
 
 Agreement with `magick in -profile a.icc -profile b.icc` (ImageMagick
@@ -714,6 +716,8 @@ Color 4 §20.2, measured in the destination profile's PCSLAB):
 | out of Generic CMYK (9-point 4-D `mft1`) | 1.19 (deep shadows) | 0.063 |
 | synthesized `mpet` profiles (formula / sampled curves, float CLUT) ↔ Display P3 | ≤ 2 / 65535 codes | — |
 | chain sRGB → BT.2020 → Adobe RGB (`-profile` ×3) | ≤ 1 / 65535 codes | — |
+| with `-black-point-compensation`, relative colorimetric: sRGB / Gray → Generic CMYK | 0.038 | 0.008 |
+| with `-black-point-compensation`, relative colorimetric: Generic CMYK → sRGB / Gray (tetrahedral) | 0.60 | 0.057 |
 
 On the CMYK CLUT's grid nodes the two agree to one 16-bit code; the
 remaining gap is between nodes, where ICC.1 prescribes "linear
@@ -748,14 +752,39 @@ only route):
 | sRGB → Generic CMYK (`mft1`), 33³ | 118 ms | 28.7 ms | 44.4 ms | 36.7 ms | 4.6 ms | 6.0 ms |
 | Generic CMYK → sRGB (4-D `mft1`), 17⁴ | 294 ms | 36.6 ms | 35.9 ms | 31.6 ms | 4.4 ms | 16.5 ms |
 
+A transform between two matrix/TRC profiles needs no precomputed
+table on integer buffers. sRGB → Display P3, 1 MP, same machine and
+bench (`exact_u8` / `exact_u16`), before → after the per-transform
+tables:
+
+| buffer | per pixel (before) | tables | tables, host threads |
+| ------ | ------------------ | ------ | -------------------- |
+| 8-bit | 48.8 ms | 10.0 ms | 2.0 ms |
+| 16-bit | 53.0 ms | 14.4 ms | 3.3 ms |
+
+The output codes are those of the per-pixel route (`tests/icc_shaper.rs`,
+236 profile pairs including sampled curves with flat runs; a value on
+an exact rounding tie may fall either way). The tables are built once
+per transform, after its first 256 (8-bit) or 32 768 (16-bit) pixels,
+and shared by its clones, so a caller converting row by row pays for
+them once.
+
 Tetrahedral interpolation alone takes the exact Generic CMYK → sRGB
 8-bit transform from 294 to 171 ms (5 table reads per pixel instead of
 16). At 12 MP sRGB → Display P3 8-bit runs in 1.04 s exact, 284 ms
 through the table and 28 ms through the table on the host's threads.
 
-Not covered: black-point compensation (ICC.1:2022 does not define it —
-its algorithm is ISO 18619, which is not among the project's reference
-documents), NamedColor profiles and DeviceLinks inside a chain.
+Black-point compensation is built from ICC.1:2022 alone: the clause
+that says how a black point is rescaled (§6.3.4.3), applied to the two
+profiles' own blacks. ICC.1 does not say how a profile's black is to be
+estimated, nor whether intents other than media-relative colorimetric
+take part; ISO 18619, the standard dedicated to the feature, is not
+among the project's reference documents. So the option acts on the
+media-relative colorimetric intent only, where it agrees with the
+black-box validator within the figures above, and leaves the other
+intents alone (the validator does change perceptual transforms into a
+CLUT profile when asked for compensation, by an amount this
+implementation does not reproduce).
 
 ## Performance
 
@@ -974,9 +1003,10 @@ matrix code points including identity and reserved values).
 Two byte-stream targets cover the ICC module: `icc_profile` feeds
 arbitrary bytes to `IccProfile::parse` and transforms between whatever
 parses; `icc_transform` adds fuzz-chosen options (rendering intent,
-CLUT interpolation, thread budget, precomputed-table grid) and uses the
-parsed profile as source, destination, the middle of a chain and as a
-DeviceLink, through the per-pixel, 8-bit, 16-bit and float paths (with
+CLUT interpolation, thread budget, black adjustments, precomputed-table
+grid) and uses the parsed profile as source, destination, the middle of
+a chain, as a DeviceLink (alone and at either end of a chain) and as a
+NamedColor list, through the per-pixel, 8-bit, 16-bit and float paths (with
 non-finite and out-of-range samples) and through a precomputed table.
 
 ```sh

@@ -6,6 +6,7 @@ use super::lut::{ClutInterpolation, Lut, simplex};
 use super::mpe::Mpe;
 use super::pcs::{self, PCS_WHITE, PcsKind};
 use super::profile::{DataColorSpace, IccProfile, ProfileClass, RenderingIntent};
+use super::shaper::Shaper;
 use crate::mat3::{Mat3, invert3, mul3v};
 
 /// Options for building an [`IccTransform`].
@@ -196,6 +197,9 @@ pub struct IccTransform {
     in_space: DataColorSpace,
     out_space: DataColorSpace,
     threads: usize,
+    /// Tables for the integer buffers of a plain matrix/TRC →
+    /// matrix/TRC transform (shared by clones).
+    shaper: Option<std::sync::Arc<Shaper>>,
 }
 
 /// A profile between the two endpoints of a chain.
@@ -798,8 +802,22 @@ impl IccTransform {
     /// the media whites of the device profiles on either side (§6.2.3),
     /// and an Abstract profile works on the values as they arrive.
     ///
-    /// Endpoints must be device, ColorSpace or Lab-style profiles (not
-    /// Abstract, DeviceLink or NamedColor); a chain of two profiles is
+    /// A DeviceLink profile (§8.6) may stand anywhere in the chain. It
+    /// takes the device values of the profile before it, which must
+    /// have the link's data colour space (that profile is then not
+    /// passed back to the PCS), or starts the chain; a link whose input
+    /// is `Lab ` / `XYZ ` takes the PCS colour instead. What follows a
+    /// link reads its output: a device profile of the link's output
+    /// colour space (device → PCS), another link, or — after a link
+    /// that ends in `Lab ` / `XYZ ` — anything that reads the PCS. The
+    /// chain must end in device values. Black adjustments
+    /// ([`TransformOptions::with_legacy_perceptual_black`],
+    /// [`TransformOptions::with_black_point_compensation`]) are not
+    /// applied to a chain with a DeviceLink in it.
+    ///
+    /// The first and last profile cannot be Abstract, and no profile
+    /// can be NamedColor; profiles that do not connect are
+    /// [`IccError::Unsupported`]. A chain of two profiles is
     /// [`IccTransform::with_options`].
     pub fn chain(profiles: &[&IccProfile], opts: TransformOptions) -> Result<Self, IccError> {
         let [first, middle @ .., last] = profiles else {
@@ -923,6 +941,14 @@ impl IccTransform {
             } else {
                 None
             };
+        let shaper = match (&s, &d) {
+            (ToPcs::Matrix { m, curves }, FromPcs::Matrix { inv, curves: out })
+                if mid.is_empty() && !lift_src_black && !drop_dst_black && bpc.is_none() =>
+            {
+                Some(Shaper::new(*m, curves, abs_scale, *inv, out))
+            }
+            _ => None,
+        };
         Ok(Self {
             src: s,
             dst: d,
@@ -938,6 +964,7 @@ impl IccTransform {
             in_space: first.header.color_space,
             out_space: last.header.color_space,
             threads: opts.threads.max(1),
+            shaper,
         })
     }
 
@@ -1171,6 +1198,7 @@ impl IccTransform {
             in_space,
             out_space,
             threads: opts.threads.max(1),
+            shaper: None,
         })
     }
 
@@ -1276,6 +1304,7 @@ impl IccTransform {
             in_space: link.header.color_space,
             out_space: link.header.pcs,
             threads: opts.threads.max(1),
+            shaper: None,
         })
     }
 
@@ -1344,6 +1373,7 @@ impl IccTransform {
         let mut out = self.clone();
         out.mid.clear();
         out.steps.clear();
+        out.shaper = None;
         out.link = Some(Link::Baked(Baked {
             grid: grid_points,
             in_ch: ic,
@@ -1564,6 +1594,11 @@ impl IccTransform {
             );
             return Ok(());
         }
+        if let Some(shaper) = &self.shaper
+            && shaper.run(src, dst, px, self.threads)
+        {
+            return Ok(());
+        }
         // Tabulating 65536 codes per channel pays off on larger images.
         let tables = if px >= 1 << 15 {
             self.tables(65535)
@@ -1595,6 +1630,11 @@ impl IccTransform {
                 |v, c| at[c][v as usize],
                 |v| (v.clamp(0.0, 1.0) * 255.0 + 0.5) as u8,
             );
+            return Ok(());
+        }
+        if let Some(shaper) = &self.shaper
+            && shaper.run(src, dst, px, self.threads)
+        {
             return Ok(());
         }
         let tables = if px >= 256 { self.tables(255) } else { None };

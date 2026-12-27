@@ -99,7 +99,7 @@ fn width_of(s: Sample) -> usize {
 ///
 /// Both formats must be one of [`frame_formats`], with colour-channel
 /// counts matching the transform (Gray 1, RGB 3, CMYK 4); convert other
-/// layouts with [`crate::convert`] first. Alpha is carried when both
+/// layouts with [`crate::convert()`] first. Alpha is carried when both
 /// sides have it, synthesised opaque when only the destination does,
 /// and dropped otherwise. Integer samples are normalised to `[0, 1]`
 /// (`CmykInverted` is complemented first); float samples pass as-is.

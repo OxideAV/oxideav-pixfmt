@@ -7,6 +7,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- *(icc)* NamedColor profiles (ICC.1:2022 §8.9): the `namedColor2Type` list (§10.17 Table 66) is parsed into `NamedColorList` — `IccProfile::named_colors()`; prefix / suffix, `root_name` / `name` / `find`, `pcs_encoded` / `lab` / `xyz` (PCSXYZ or the legacy 16-bit PCSLAB of Tables 42 / 43), `device` coordinates. The colour count and the device coordinate count are checked against the tag's own size before anything is allocated. `IccTransform::named_colors_to_device(&named, &dst, opts)` renders the list through another profile's PCS → device transform; `IccProfileBuilder::named_color2_tag` writes the tag. `tests/icc_named.rs` (#15)
+- *(icc)* DeviceLink profiles inside `IccTransform::chain`, at any position: the chain carries either a PCS colour or device values; a link connects to the device profile before it (same data colour space) or, when it starts or ends in `Lab ` / `XYZ `, to the connection space; a device profile after a link reads the link's output. Chains that do not connect are `IccError::Unsupported` (#15)
+- *(icc)* `TransformOptions::with_black_point_compensation(true)` for the media-relative colorimetric intent: the §6.3.4.3 linear scaling in PCSXYZ (PCS white fixed) from the source profile's black to the destination's, each black being what the profile returns for PCS black through its own transforms (or its darkest device corner when it has no PCS → device transform). Against the black-box validator's `-black-point-compensation` on the system CLUT printer profile: sRGB / Gray → CMYK within 0.038 ΔE2000, CMYK → sRGB / Gray within 0.60 (the 4-D table's interpolation residual). ISO 18619 is not staged, so the perceptual and saturation intents are left alone (#15)
+
+### Performance
+
+- *(icc)* matrix/TRC → matrix/TRC transforms on 8- and 16-bit buffers run through tables kept in the transform (built once, after its first 256 / 32 768 pixels, shared by clones): the tone curves per input code, and the output code found among the destination curve's values at the code boundaries instead of evaluating the Annex F.1 inverse per sample. Same codes as the per-pixel route (`tests/icc_shaper.rs`). sRGB → Display P3, 1 MP, serial, Apple M4 Max on a shared machine: 8-bit 48.8 → 10.0 ms, 16-bit 53.0 → 14.4 ms; on the host's threads 7.0 → 2.0 ms and 9.4 → 3.3 ms. Every other path of `icc_transform`, `colorspace_models` and `yuv_rgb` measures within run-to-run noise of before
+
 ## [0.1.14](https://github.com/OxideAV/oxideav-pixfmt/compare/v0.1.13...v0.1.14) - 2026-12-13
 
 ### Added
