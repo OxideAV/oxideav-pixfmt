@@ -759,8 +759,8 @@ tables:
 
 | buffer | per pixel (before) | tables | tables, host threads |
 | ------ | ------------------ | ------ | -------------------- |
-| 8-bit | 48.8 ms | 10.0 ms | 2.0 ms |
-| 16-bit | 53.0 ms | 14.4 ms | 3.3 ms |
+| 8-bit | 48.8 ms (7.0 ms on the host's threads) | 8.4 ms | 1.7 ms |
+| 16-bit | 53.0 ms (9.4 ms) | 13.0 ms | 3.1 ms |
 
 The output codes are those of the per-pixel route (`tests/icc_shaper.rs`,
 236 profile pairs including sampled curves with flat runs; a value on

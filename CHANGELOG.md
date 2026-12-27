@@ -15,7 +15,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Performance
 
-- *(icc)* matrix/TRC → matrix/TRC transforms on 8- and 16-bit buffers run through tables kept in the transform (built once, after its first 256 / 32 768 pixels, shared by clones): the tone curves per input code, and the output code found among the destination curve's values at the code boundaries instead of evaluating the Annex F.1 inverse per sample. Same codes as the per-pixel route (`tests/icc_shaper.rs`). sRGB → Display P3, 1 MP, serial, Apple M4 Max on a shared machine: 8-bit 48.8 → 10.0 ms, 16-bit 53.0 → 14.4 ms; on the host's threads 7.0 → 2.0 ms and 9.4 → 3.3 ms. Every other path of `icc_transform`, `colorspace_models` and `yuv_rgb` measures within run-to-run noise of before
+- *(icc)* matrix/TRC → matrix/TRC transforms on 8- and 16-bit buffers run through tables kept in the transform (built once, after its first 256 / 32 768 pixels, shared by clones): the tone curves per input code, and the output code found among the destination curve's values at the code boundaries instead of evaluating the Annex F.1 inverse per sample. Same codes as the per-pixel route (`tests/icc_shaper.rs`). sRGB → Display P3, 1 MP, serial, Apple M4 Max on a shared machine: 8-bit 48.8 → 8.4 ms, 16-bit 53.0 → 13.0 ms; on the host's threads 7.0 → 1.7 ms and 9.4 → 3.1 ms. The other paths of `icc_transform` and all of `colorspace_models` and `yuv_rgb` run the code they ran before
 
 ## [0.1.14](https://github.com/OxideAV/oxideav-pixfmt/compare/v0.1.13...v0.1.14) - 2026-12-13
 
