@@ -1,5 +1,5 @@
 //! Black-box comparison of `colorspace::ColorModel` with `magick
-//! -colorspace X` (ImageMagick 7 Q16-HDRI, 32-bit float raw I/O). The
+//! -colorspace X` (ImageMagick 7 Q16 or Q16-HDRI, 32-bit float raw I/O). The
 //! channel scalings ImageMagick stores (e.g. `L*/100`, `a*/255 + 0.5`,
 //! hue/360) were read off its output; the formulas are the staged ones
 //! our code implements. Skips when `magick` is not on `PATH`.
@@ -12,12 +12,22 @@ use oxideav_pixfmt::colorspace::{CineonLog, ColorModel, LabWhite, LumaWeights};
 /// The luma weights ImageMagick's HCL / YIQ / YUV rows use (measured).
 const MAGICK_LUMA: LumaWeights = LumaWeights::new(0.298839, 0.114350);
 
-fn magick_available() -> bool {
-    Command::new("magick")
-        .arg("-version")
-        .output()
-        .map(|o| o.status.success())
-        .unwrap_or(false)
+/// Integer Q16 clips intermediate channels to the unit interval, even
+/// when the requested raw input and output format is floating point.
+fn magick_hdri() -> Option<bool> {
+    let version = Command::new("magick").arg("-version").output().ok()?;
+    if !version.status.success() {
+        return None;
+    }
+    let banner = String::from_utf8_lossy(&version.stdout);
+    let first = banner.lines().next()?;
+    if first.contains("HDRI") {
+        Some(true)
+    } else if first.split_whitespace().any(|word| word == "Q16") {
+        Some(false)
+    } else {
+        None
+    }
 }
 
 fn probes() -> Vec<[f32; 3]> {
@@ -75,6 +85,11 @@ fn magick_run(px: &[[f32; 3]], cs: &str, inverse: bool) -> Vec<[f64; 3]> {
     let d = std::fs::read(&o).unwrap();
     let _ = std::fs::remove_file(&i);
     let _ = std::fs::remove_file(&o);
+    assert_eq!(
+        d.len(),
+        px.len() * 3 * size_of::<f32>(),
+        "{cs} output length"
+    );
     let f: Vec<f64> = d
         .as_chunks::<4>()
         .0
@@ -86,10 +101,10 @@ fn magick_run(px: &[[f32; 3]], cs: &str, inverse: bool) -> Vec<[f64; 3]> {
 
 #[test]
 fn models_match_magick_colorspace() {
-    if !magick_available() {
-        eprintln!("magick not found; skipping");
+    let Some(hdri) = magick_hdri() else {
+        eprintln!("requires a Q16 or HDRI magick binary");
         return;
-    }
+    };
     let px = probes();
     // (ImageMagick name, our model, scaling of ours into IM's storage,
     // tolerance, compare hue channel?)
@@ -246,7 +261,10 @@ fn models_match_magick_colorspace() {
             } else {
                 *p
             };
-            let ours = scale(model.from_srgb(input.map(|v| v as f64)));
+            let mut ours = scale(model.from_srgb(input.map(|v| v as f64)));
+            if !hdri {
+                ours = ours.map(|value| value.clamp(0.0, 1.0));
+            }
             for c in 0..3 {
                 // Skip the hue of achromatic colours (powerless; a
                 // near-zero chroma makes it numerically arbitrary).
@@ -274,21 +292,27 @@ fn models_match_magick_colorspace() {
 
 #[test]
 fn inverse_models_match_magick() {
-    if !magick_available() {
-        eprintln!("magick not found; skipping");
+    let Some(hdri) = magick_hdri() else {
+        eprintln!("requires a Q16 or HDRI magick binary");
         return;
-    }
+    };
     // Model values (in ImageMagick's storage scaling) on a grid; both
     // sides convert them back to sRGB.
+    // Choose inputs that both sides can represent. A half-code change
+    // in hue can move several output codes near saturated colours.
+    let level = |i: u8| {
+        let v = 0.1 + 0.2 * f32::from(i);
+        if hdri {
+            v
+        } else {
+            (v * 65535.0).round() / 65535.0
+        }
+    };
     let mut grid = Vec::new();
     for a in 0..5 {
         for b in 0..5 {
             for c in 0..5 {
-                grid.push([
-                    0.1 + 0.2 * a as f32,
-                    0.1 + 0.2 * b as f32,
-                    0.1 + 0.2 * c as f32,
-                ]);
+                grid.push([level(a), level(b), level(c)]);
             }
         }
     }

@@ -904,18 +904,37 @@ fn packed16_words_match_validator_layouts() {
             &ConvertOptions::default(),
         )
         .expect("word → Rgb24");
-        let theirs = ffmpeg_convert(&raw, name, "rgb24", "null");
+        // Check the fixture bytes independently of both converters.
+        let green = if name.contains("565") { 0x07e0 } else { 0x03e0 };
+        let high = if green == 0x07e0 { 0xf800 } else { 0x7c00 };
+        let (red, blue) = if name.starts_with("rgb") {
+            (high, 31)
+        } else {
+            (31, high)
+        };
+        let expected: [u16; 5] = [red, green, blue, high | green | 31, 0];
+        for (bytes, word) in raw.as_chunks::<2>().0.iter().zip(expected) {
+            let pair = if name.ends_with("be") {
+                word.to_be_bytes()
+            } else {
+                word.to_le_bytes()
+            };
+            assert_eq!(*bytes, pair, "{name}: fixture byte order");
+        }
+        // Some FFmpeg builds interpret foreign-endian input as native
+        // words on the direct RGB24 path. Request an explicit word-order
+        // conversion before widening, with all original input bytes intact.
+        let endian = if cfg!(target_endian = "little") {
+            "le"
+        } else {
+            "be"
+        };
+        let native = format!("format={}{endian}", &name[..6]);
+        let theirs = ffmpeg_convert(&raw, name, "rgb24", &native);
         assert_eq!(theirs.len(), W * H * 3, "{name}: validator output size");
-        // The pure words come out pure on both sides.
-        assert_eq!(
-            &theirs[..15],
-            &[255, 0, 0, 0, 255, 0, 0, 0, 255, 255, 255, 255, 0, 0, 0]
-        );
-        assert_eq!(
-            &ours.planes[0].data[..15],
-            &theirs[..15],
-            "{name}: pure words"
-        );
+        let primaries = [255, 0, 0, 0, 255, 0, 0, 0, 255, 255, 255, 255, 0, 0, 0];
+        assert_eq!(&theirs[..15], &primaries, "{name}: validator primaries");
+        assert_eq!(&ours.planes[0].data[..15], &primaries, "{name}: primaries");
         let d = max_abs_diff(&ours.planes[0].data, &theirs);
         assert!(d <= 2, "{name} → rgb24: max diff {d}");
     }
